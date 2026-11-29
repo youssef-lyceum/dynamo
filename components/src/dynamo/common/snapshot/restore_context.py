@@ -174,7 +174,13 @@ def _read_restore_proxy_env() -> dict[str, str] | None:
 
 def _find_restore_proxy() -> Path | None:
     """Return the procfs directory of the nearest proxy ancestor, if any."""
-    pid = os.getppid()
+    # Not os.getppid(): a worker that was PID 1 at capture is restored as PID 1
+    # of a nested PID namespace, where getppid() returns 0. Procfs PIDs are in
+    # the Pod's namespace, which also contains the proxy.
+    try:
+        pid = _read_ppid(_PROC_ROOT / "self")
+    except FileNotFoundError:
+        return None
     visited: set[int] = set()
     # PID 0 means the parent is outside this PID namespace.
     while pid > 0 and pid not in visited:
@@ -184,15 +190,20 @@ def _find_restore_proxy() -> Path | None:
             command = (proc / "cmdline").read_bytes()
             if _is_restore_proxy_command(command):
                 return proc
-            stat = (proc / "stat").read_bytes()
+            ppid = _read_ppid(proc)
         except FileNotFoundError:
             # No procfs, or the ancestor exited; keep legacy context loading.
             return None
         if pid == 1:
             return None
-        # The command name in parentheses may contain spaces; ppid follows it.
-        pid = int(stat.rpartition(b")")[2].split()[1])
+        pid = ppid
     return None
+
+
+def _read_ppid(proc: Path) -> int:
+    stat = (proc / "stat").read_bytes()
+    # The command name in parentheses may contain spaces; ppid follows it.
+    return int(stat.rpartition(b")")[2].split()[1])
 
 
 def _is_restore_proxy_command(command: bytes) -> bool:

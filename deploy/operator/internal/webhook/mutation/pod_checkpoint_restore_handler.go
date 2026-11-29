@@ -367,8 +367,18 @@ func applyDynamoRestorePolicy(pod *corev1.Pod, mappings []podcontract.ContainerM
 		}
 	}
 
+	initContainers := make([]corev1.Container, 0, len(mappings))
+	for i, mapping := range mappings {
+		initContainer, err := restoreContextInitContainer(containers[mapping.Destination], i)
+		if err != nil {
+			return err
+		}
+		initContainers = append(initContainers, initContainer)
+	}
+
 	// Apply Dynamo's standby and startup policy only after the complete
 	// destination set has passed validation, preserving all-or-nothing mutation.
+	pod.Spec.InitContainers = append(pod.Spec.InitContainers, initContainers...)
 	for _, mapping := range mappings {
 		container := containers[mapping.Destination]
 		found := false
@@ -387,4 +397,48 @@ func applyDynamoRestorePolicy(pod *corev1.Pod, mappings []podcontract.ContainerM
 		checkpoint.EnsureRestoreStartupProbe(container)
 	}
 	return nil
+}
+
+// restoreContextInitContainer writes the destination's restore env into its
+// snapshot-control directory before the restore, as the standby entrypoint did.
+// snapshot-restore-proxy replaces the entrypoint, and the restored worker cannot
+// read the proxy's env: it runs in a nested PID namespace whose procfs does not
+// show the proxy.
+func restoreContextInitContainer(container *corev1.Container, index int) (corev1.Container, error) {
+	var controlMount *corev1.VolumeMount
+	for i := range container.VolumeMounts {
+		if container.VolumeMounts[i].Name == podcontract.SnapshotControlVolumeName {
+			controlMount = &container.VolumeMounts[i]
+			break
+		}
+	}
+	if controlMount == nil {
+		return corev1.Container{}, fmt.Errorf("restore destination container %q has no %s mount", container.Name, podcontract.SnapshotControlVolumeName)
+	}
+
+	env := make([]corev1.EnvVar, 0, len(container.Env)+1)
+	for _, variable := range container.Env {
+		// An unnamed container in a resource reference means the container
+		// reading it; keep it pointing at the destination.
+		if ref := variable.ValueFrom; ref != nil && ref.ResourceFieldRef != nil && ref.ResourceFieldRef.ContainerName == "" {
+			variable = *variable.DeepCopy()
+			variable.ValueFrom.ResourceFieldRef.ContainerName = container.Name
+		}
+		env = append(env, variable)
+	}
+	env = append(env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
+
+	return corev1.Container{
+		Name:            fmt.Sprintf("restore-context-%d", index),
+		Image:           container.Image,
+		ImagePullPolicy: container.ImagePullPolicy,
+		Command: []string{
+			container.Command[0], "-c",
+			"from dynamo.common.snapshot.restore_context import write_snapshot_restore_context; write_snapshot_restore_context()",
+		},
+		Env:             env,
+		EnvFrom:         container.EnvFrom,
+		VolumeMounts:    []corev1.VolumeMount{*controlMount},
+		SecurityContext: container.SecurityContext,
+	}, nil
 }

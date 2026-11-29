@@ -52,7 +52,7 @@ def write_restore_context(monkeypatch, tmp_path, env):
 
 def write_proc(pid, command, ppid, comm="proc"):
     proc = restore_context._PROC_ROOT / str(pid)
-    proc.mkdir(parents=True, exist_ok=True)
+    proc.mkdir(parents=True)
     (proc / "cmdline").write_bytes(command)
     (proc / "stat").write_bytes(f"{pid} ({comm}) S {ppid} {pid} {pid} 0\n".encode())
     return proc
@@ -62,7 +62,7 @@ def write_proc(pid, command, ppid, comm="proc"):
 def restore_proxy(monkeypatch, tmp_path):
     control_path = tmp_path / "custom-control"
     control_path.mkdir()
-    write_proc("self", b"python3\0", ppid=42)
+    monkeypatch.setattr(os, "getppid", lambda: 42)
     proxy = write_proc(
         42, os.fsencode(control_path / "snapshot-restore-proxy") + b"\0", ppid=1
     )
@@ -134,21 +134,7 @@ def test_proxy_found_above_wrapper_process(monkeypatch, restore_proxy, comm):
     """A launch shell between the proxy and the worker does not hide the proxy."""
     proxy, _ = restore_proxy
     write_proc(43, b"/bin/sh\0-c\0python3 -m dynamo.vllm; sleep 1\0", 42, comm)
-    write_proc("self", b"python3\0", ppid=43)
-    (proxy / "environ").write_bytes(b"POD_UID=destination-uid\0")
-    monkeypatch.setenv("POD_UID", "capture-uid")
-
-    apply_snapshot_restore_env()
-
-    assert os.environ["POD_UID"] == "destination-uid"
-
-
-def test_proxy_found_when_worker_is_pid_1_of_nested_namespace(
-    monkeypatch, restore_proxy
-):
-    """A worker that was PID 1 at capture gets 0 from getppid() after restore."""
-    proxy, _ = restore_proxy
-    monkeypatch.setattr(os, "getppid", lambda: 0)
+    monkeypatch.setattr(os, "getppid", lambda: 43)
     (proxy / "environ").write_bytes(b"POD_UID=destination-uid\0")
     monkeypatch.setenv("POD_UID", "capture-uid")
 
@@ -158,7 +144,7 @@ def test_proxy_found_when_worker_is_pid_1_of_nested_namespace(
 
 
 def test_parent_outside_pid_namespace_uses_legacy_context(monkeypatch, restore_proxy):
-    write_proc("self", b"python3\0", ppid=0)
+    monkeypatch.setattr(os, "getppid", lambda: 0)
     monkeypatch.setenv("POD_UID", "destination-uid")
     write_snapshot_restore_context()
     monkeypatch.setenv("POD_UID", "capture-uid")

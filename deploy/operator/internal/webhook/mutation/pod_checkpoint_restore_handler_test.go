@@ -95,6 +95,45 @@ func TestPodCheckpointRestoreMutatorNativeRestore(t *testing.T) {
 		}
 	})
 
+	t.Run("writes each destination's restore env before the restore", func(t *testing.T) {
+		t.Log("Given a native restore candidate whose engine reads a resource of its own container")
+		pod := nativeRestoreCandidatePod(snapshot)
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{
+			{Name: "DYN_NAMESPACE", Value: "destination"},
+			{Name: "GPU_LIMIT", ValueFrom: &corev1.EnvVarSource{
+				ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.nvidia.com/gpu"},
+			}},
+		}
+		original := mustMarshalPod(t, pod)
+		req := admission.Request{
+			Operation: admissionv1.Create,
+			Namespace: pod.Namespace,
+			Object:    runtime.RawExtension{Raw: original}}
+
+		t.Log("When the Dynamo admission webhook shapes the Pod")
+		resp := mutator.Handle(ctx, req)
+
+		t.Log("Then an init container per destination writes that destination's env into its control directory")
+		require.True(t, resp.Allowed)
+		shaped := applyAdmissionPatches(t, original, resp)
+		require.Len(t, shaped.Spec.InitContainers, 2)
+		for i, init := range shaped.Spec.InitContainers {
+			destination := shaped.Spec.Containers[i]
+			assert.Equal(t, destination.Image, init.Image)
+			assert.Equal(t, []string{"python3", "-c",
+				"from dynamo.common.snapshot.restore_context import write_snapshot_restore_context; write_snapshot_restore_context()"},
+				init.Command)
+			assert.Equal(t, []corev1.VolumeMount{destination.VolumeMounts[0]}, init.VolumeMounts)
+			assert.Equal(t, destination.Name, init.VolumeMounts[0].SubPath)
+			assert.Contains(t, init.Env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
+		}
+		initEnv := shaped.Spec.InitContainers[0].Env
+		assert.Equal(t, corev1.EnvVar{Name: "DYN_NAMESPACE", Value: "destination"}, initEnv[0])
+		assert.Equal(t, "GPU_LIMIT", initEnv[1].Name)
+		assert.Equal(t, "engine-0", initEnv[1].ValueFrom.ResourceFieldRef.ContainerName)
+		assert.Empty(t, shaped.Spec.Containers[0].Env[1].ValueFrom.ResourceFieldRef.ContainerName)
+	})
+
 	t.Run("preserves workload health semantics in the restore startup gate", func(t *testing.T) {
 		t.Log("Given a native restore candidate whose liveness probe defines engine startup")
 		pod := nativeRestoreCandidatePod(snapshot)
